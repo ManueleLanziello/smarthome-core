@@ -10,6 +10,7 @@
   "license": "UNLICENSED",
   "private": true,
   "dependencies": {
+    "@noble/curves": "^2.3.0",
     "tuyapi": "7.7.0"
   }
 }

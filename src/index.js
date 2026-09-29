@@ -50,5 +50,19 @@ export {
 } from './devices/tapo/c410/camera-manager.js';
 export { c410ProbePath, c410WorkerPath } from './devices/tapo/c410/paths.js';
 export { TapoCameraVerificationError, verifyTapoC410 } from './devices/tapo/c410/verifier.js';
+export { TpapClient, classifyHttpBody } from './devices/tapo/p105/client.js';
+export { TpapSession } from './devices/tapo/p105/session.js';
+export { createSpake2Exchange } from './devices/tapo/p105/spake2.js';
+export { createTpapHttpAgent, postTpapBuffer, postTpapJson } from './devices/tapo/p105/http.js';
+export { verifyTapoP105 } from './devices/tapo/p105/verifier.js';
+export {
+  DEVICE_POLL_INTERVAL_MS,
+  DEVICE_FRESHNESS_MS,
+  OFFLINE_FAILURE_THRESHOLD,
+  LOGIN_BACKOFF_MS,
+  DeviceCommunicationError,
+  DeviceManager,
+  DeviceManager as TapoSwitchRuntime,
+} from './devices/tapo/p105/switch-runtime.js';
 export { RoleRuntimeManager } from './runtime/role-runtime-manager.js';
 export { normalizeSnzb02pPayload } from './devices/zigbee/sonoff/snzb-02p-mqtt-adapter.js';
