@@ -107,8 +107,16 @@ export function encodeWt200Schedule(rawValue, { weekPattern = null, normalPeriod
   return buffer.toString('base64');
 }
 
-export function buildWt200LanSnapshot({ deviceId, rawDps, scheduleRaw = null, updatedAt = null }) {
+export function buildWt200LanSnapshot({ deviceId, rawDps, scheduleRaw = null, updatedAt = null, datapointUpdatedAt = null }) {
   const dps = rawDps && typeof rawDps === 'object' ? structuredClone(rawDps) : {};
+  const hasObservationMap = datapointUpdatedAt && typeof datapointUpdatedAt === 'object';
+  const observedAt = hasObservationMap ? structuredClone(datapointUpdatedAt) : {};
+  const timestampFor = dp => {
+    const key = String(dp);
+    if (!Object.hasOwn(dps, key)) return null;
+    if (Object.hasOwn(observedAt, key)) return observedAt[key];
+    return hasObservationMap ? null : updatedAt;
+  };
   const parsedSchedule = parseWt200Schedule(scheduleRaw, dps['107']);
 
   return {
@@ -119,6 +127,11 @@ export function buildWt200LanSnapshot({ deviceId, rawDps, scheduleRaw = null, up
       mode: normalizeWt200LanMode(dps['4']),
     },
     heatingActive: normalizeWt200HeatingActive(dps['5']),
+    temperatureUpdatedAt: timestampFor(3),
+    setpointUpdatedAt: timestampFor(2),
+    modeUpdatedAt: timestampFor(4),
+    heatingUpdatedAt: timestampFor(5),
+    datapointUpdatedAt: observedAt,
     rawDps: dps,
     schedule: parsedSchedule
       ? {
@@ -144,6 +157,7 @@ export class Wt200TuyaLanAdapter {
     this.now = now;
     this.device = null;
     this.rawDps = {};
+    this.datapointUpdatedAt = {};
     this.scheduleRaw = null;
     this.stateListeners = new Set();
     this.operationQueue = Promise.resolve();
@@ -207,17 +221,22 @@ export class Wt200TuyaLanAdapter {
     return () => this.stateListeners.delete(listener);
   }
 
-  capturePayload(payload, { notify = false } = {}) {
+  capturePayload(payload, { notify = false, observedAt = null } = {}) {
     const dps = payload?.dps;
     if (!dps || typeof dps !== 'object') return;
-    Object.assign(this.rawDps, dps);
+    const observationTime = observedAt ?? this.now();
+    for (const [dp, value] of Object.entries(dps)) {
+      this.rawDps[dp] = value;
+      this.datapointUpdatedAt[dp] = observationTime;
+    }
     if (typeof dps['105'] === 'string') this.scheduleRaw = dps['105'];
     if (notify && Object.hasOwn(dps, '5')) {
       const snapshot = buildWt200LanSnapshot({
         deviceId: this.deviceId,
         rawDps: this.rawDps,
         scheduleRaw: this.scheduleRaw,
-        updatedAt: this.now(),
+        updatedAt: observationTime,
+        datapointUpdatedAt: this.datapointUpdatedAt,
       });
       for (const listener of this.stateListeners) {
         try { listener(snapshot, { changedDps: structuredClone(dps) }); } catch { /* A consumer must not break LAN capture. */ }
@@ -235,12 +254,14 @@ export class Wt200TuyaLanAdapter {
         error.code = 'WT200_LAN_INCOMPLETE_STATE';
         throw error;
       }
-      this.capturePayload(payload);
+      const observedAt = this.now();
+      this.capturePayload(payload, { observedAt });
       return buildWt200LanSnapshot({
         deviceId: this.deviceId,
         rawDps: this.rawDps,
         scheduleRaw: this.scheduleRaw,
-        updatedAt: this.now(),
+        updatedAt: observedAt,
+        datapointUpdatedAt: this.datapointUpdatedAt,
       });
     });
   }
@@ -264,6 +285,7 @@ export class Wt200TuyaLanAdapter {
         rawDps: this.rawDps,
         scheduleRaw,
         updatedAt: this.now(),
+        datapointUpdatedAt: this.datapointUpdatedAt,
       });
     });
   }
@@ -288,7 +310,7 @@ export class Wt200TuyaLanAdapter {
         error.code = 'WEEK_PATTERN_NOT_CONFIRMED';
         throw error;
       }
-      return buildWt200LanSnapshot({ deviceId: this.deviceId, rawDps: this.rawDps, scheduleRaw: this.scheduleRaw, updatedAt: this.now() });
+      return buildWt200LanSnapshot({ deviceId: this.deviceId, rawDps: this.rawDps, scheduleRaw: this.scheduleRaw, updatedAt: this.now(), datapointUpdatedAt: this.datapointUpdatedAt });
     });
   }
 

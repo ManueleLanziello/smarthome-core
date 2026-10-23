@@ -44,6 +44,18 @@ test('normalizza i DPS LAN di termostato e conserva DP107 raw', () => {
   assert.equal(snapshot.schedule.raw, SCHEDULE_RAW);
 });
 
+test('non inventa timestamp per datapoint presenti ma mai osservati', () => {
+  const snapshot = buildWt200LanSnapshot({
+    deviceId: 'wt200-1',
+    rawDps: { 2: 220, 3: 205 },
+    updatedAt: '2026-10-23T10:01:00.000Z',
+    datapointUpdatedAt: { 3: '2026-10-23T10:01:00.000Z' },
+  });
+
+  assert.equal(snapshot.temperatureUpdatedAt, '2026-10-23T10:01:00.000Z');
+  assert.equal(snapshot.setpointUpdatedAt, null);
+});
+
 test('mappa DP107 soltanto sulle tre modalita settimanali consentite', () => {
   assert.deepEqual(['0', '1', '2', '3'].map(normalizeWt200WeekPattern), ['Chiuso', '5+2', '6+1', '7']);
   assert.equal(encodeWt200WeekPattern('5+2'), '1');
@@ -167,6 +179,62 @@ test('pubblica immediatamente lo stato LAN reale quando data o dp-refresh contie
   assert.equal(published[1].snapshot.heatingActive, false);
   assert.deepEqual(published[1].metadata.changedDps, { 5: '0' });
   assert.equal(adapter.rawDps['5'], '0');
+});
+
+test('payload parziale aggiorna soltanto i timestamp dei datapoint realmente osservati', async () => {
+  const timestamps = ['2026-10-23T10:00:00.000Z', '2026-10-23T10:01:00.000Z'];
+  const payloads = [
+    { dps: { 2: 220, 3: 200, 4: 'home', 5: '1' } },
+    { dps: { 3: 205 } },
+  ];
+  const fake = {
+    on() {}, async connect() {}, async disconnect() {},
+    async get() { return payloads.shift(); },
+  };
+  const adapter = new Wt200TuyaLanAdapter({
+    deviceId: 'wt200-1', ip: '127.0.0.1', localKey: 'test',
+    createDevice: () => fake, now: () => timestamps.shift(),
+  });
+
+  const first = await adapter.read();
+  const partial = await adapter.read();
+
+  assert.equal(first.setpointUpdatedAt, '2026-10-23T10:00:00.000Z');
+  assert.equal(first.heatingUpdatedAt, '2026-10-23T10:00:00.000Z');
+  assert.equal(partial.temperatureUpdatedAt, '2026-10-23T10:01:00.000Z');
+  assert.equal(partial.setpointUpdatedAt, '2026-10-23T10:00:00.000Z');
+  assert.equal(partial.modeUpdatedAt, '2026-10-23T10:00:00.000Z');
+  assert.equal(partial.heatingUpdatedAt, '2026-10-23T10:00:00.000Z');
+  assert.equal(partial.thermostat.setpointTemperature, 22);
+  assert.equal(partial.heatingActive, true);
+});
+
+test('payload mai osservato senza DP5 mantiene heating sconosciuto e reconnect non scrive', async () => {
+  const devices = [];
+  let writes = 0;
+  const listeners = new Map();
+  const first = {
+    on(event, listener) { listeners.set(event, listener); },
+    async connect() {}, async disconnect() {}, async set() { writes += 1; },
+    async get() { return { dps: { 3: 200 } }; },
+  };
+  const second = {
+    on() {}, async connect() {}, async disconnect() {}, async set() { writes += 1; },
+    async get() { return { dps: { 3: 205 } }; },
+  };
+  const adapter = new Wt200TuyaLanAdapter({
+    deviceId: 'wt200-1', ip: '127.0.0.1', localKey: 'test',
+    createDevice: () => devices.length ? second : (devices.push(first), first),
+  });
+
+  const initial = await adapter.read();
+  listeners.get('disconnected')();
+  const reconnected = await adapter.read();
+
+  assert.equal(initial.heatingActive, null);
+  assert.equal(initial.heatingUpdatedAt, null);
+  assert.equal(reconnected.heatingActive, null);
+  assert.equal(writes, 0);
 });
 
 test('writeSchedule invia esclusivamente DP105 serializzato', async () => {
