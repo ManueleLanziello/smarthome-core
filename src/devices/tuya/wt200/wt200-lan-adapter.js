@@ -145,8 +145,42 @@ export function buildWt200LanSnapshot({ deviceId, rawDps, scheduleRaw = null, up
   };
 }
 
+function diagnosticValueType(value) {
+  if (Buffer.isBuffer(value)) return 'buffer';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
+
+function diagnosticValueLength(value) {
+  return typeof value === 'string' || Array.isArray(value) || Buffer.isBuffer(value)
+    ? value.length
+    : null;
+}
+
+function scheduleDatapointDiagnostic({ key, currentDps, cachedDps }) {
+  const current = Object.hasOwn(currentDps, key);
+  const cached = Object.hasOwn(cachedDps, key);
+  const source = current ? 'current' : cached ? 'cache' : 'never';
+  const value = current ? currentDps[key] : cached ? cachedDps[key] : undefined;
+  if (key === '105') {
+    return {
+      source,
+      type: source === 'never' ? null : diagnosticValueType(value),
+      length: source === 'never' ? null : diagnosticValueLength(value),
+      valid: source === 'never' ? null : Boolean(parseWt200Schedule(value)),
+    };
+  }
+  const normalized = source === 'never' ? null : normalizeWt200WeekPattern(value);
+  return {
+    source,
+    type: source === 'never' ? null : diagnosticValueType(value),
+    normalized,
+    valid: source === 'never' ? null : ['5+2', '6+1', '7'].includes(normalized),
+  };
+}
+
 export class Wt200TuyaLanAdapter {
-  constructor({ deviceId, ip, localKey, createDevice = (options) => new TuyAPI(options), now = () => new Date().toISOString(), operationTimeoutMs = 3000 }) {
+  constructor({ deviceId, ip, localKey, createDevice = (options) => new TuyAPI(options), now = () => new Date().toISOString(), operationTimeoutMs = 3000, scheduleDiagnostics = false, diagnosticLogger = console.info }) {
     if (!deviceId || !ip || !localKey) {
       throw new TypeError('deviceId, ip e localKey sono obbligatori per il client LAN WT200.');
     }
@@ -162,6 +196,10 @@ export class Wt200TuyaLanAdapter {
     this.stateListeners = new Set();
     this.operationQueue = Promise.resolve();
     this.operationTimeoutMs = operationTimeoutMs;
+    this.scheduleDiagnostics = scheduleDiagnostics === true;
+    this.diagnosticLogger = diagnosticLogger;
+    this.connectionSequence = 0;
+    this.connected = false;
   }
 
   serialize(operation) {
@@ -201,15 +239,20 @@ export class Wt200TuyaLanAdapter {
       issueRefreshOnConnect: false,
     });
     this.device = device;
-    device.on('data', (payload) => this.capturePayload(payload, { notify: true }));
-    device.on('dp-refresh', (payload) => this.capturePayload(payload, { notify: true }));
+    device.on('data', (payload) => this.capturePayload(payload, { notify: true, eventType: 'data' }));
+    device.on('dp-refresh', (payload) => this.capturePayload(payload, { notify: true, eventType: 'dp-refresh' }));
     const invalidate = () => {
-      if (this.device === device) this.device = null;
+      if (this.device === device) {
+        this.device = null;
+        this.connected = false;
+      }
     };
     device.on('disconnected', invalidate);
     device.on('error', invalidate);
     try {
       await device.connect();
+      this.connected = true;
+      this.connectionSequence += 1;
     } catch (error) {
       invalidate();
       throw error;
@@ -221,10 +264,30 @@ export class Wt200TuyaLanAdapter {
     return () => this.stateListeners.delete(listener);
   }
 
-  capturePayload(payload, { notify = false, observedAt = null } = {}) {
+  emitScheduleDiagnostics(eventType, dps, timestamp) {
+    if (!this.scheduleDiagnostics || typeof this.diagnosticLogger !== 'function') return;
+    const currentDps = dps && typeof dps === 'object' ? dps : {};
+    const diagnostic = {
+      timestamp,
+      eventType,
+      connected: this.connected,
+      connectionSequence: this.connectionSequence,
+      datapointKeys: Object.keys(currentDps).sort((left, right) => Number(left) - Number(right)),
+      dp105: scheduleDatapointDiagnostic({ key: '105', currentDps, cachedDps: this.rawDps }),
+      dp107: scheduleDatapointDiagnostic({ key: '107', currentDps, cachedDps: this.rawDps }),
+    };
+    try {
+      this.diagnosticLogger(`[WT200 schedule diagnostics] ${JSON.stringify(diagnostic)}`);
+    } catch {
+      // Diagnostics must never interfere with the LAN runtime.
+    }
+  }
+
+  capturePayload(payload, { notify = false, observedAt = null, eventType = 'unknown' } = {}) {
     const dps = payload?.dps;
-    if (!dps || typeof dps !== 'object') return;
     const observationTime = observedAt ?? this.now();
+    this.emitScheduleDiagnostics(eventType, dps, observationTime);
+    if (!dps || typeof dps !== 'object') return;
     for (const [dp, value] of Object.entries(dps)) {
       this.rawDps[dp] = value;
       this.datapointUpdatedAt[dp] = observationTime;
@@ -255,7 +318,7 @@ export class Wt200TuyaLanAdapter {
         throw error;
       }
       const observedAt = this.now();
-      this.capturePayload(payload, { observedAt });
+      this.capturePayload(payload, { observedAt, eventType: 'get' });
       return buildWt200LanSnapshot({
         deviceId: this.deviceId,
         rawDps: this.rawDps,
@@ -304,7 +367,7 @@ export class Wt200TuyaLanAdapter {
       this.rawDps['107'] = raw;
       if (!this.device) await this.connect();
       const status = await this.device.get({ schema: true });
-      this.capturePayload(status);
+      this.capturePayload(status, { eventType: 'get-after-week-pattern-write' });
       if (this.rawDps['107'] !== raw) {
         const error = new Error('Il WT200 non ha confermato la modalita settimanale richiesta.');
         error.code = 'WEEK_PATTERN_NOT_CONFIRMED';
@@ -339,6 +402,7 @@ export class Wt200TuyaLanAdapter {
     if (!this.device) return;
     const device = this.device;
     this.device = null;
+    this.connected = false;
     await device.disconnect();
   }
 }

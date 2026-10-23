@@ -13,6 +13,9 @@ import {
 
 const SCHEDULE_RAW = 'BgAAFAgAAA8LEgAPDRwADxEAABYWAAAPBgAAFBYAAA8=';
 const UPDATED_SCHEDULE_RAW = 'BgAAFAgAAA8LEgAPDR4ADxEAABYWAAAPBgAAFBYAAA8=';
+const DIAGNOSTIC_PREFIX = '[WT200 schedule diagnostics] ';
+
+const parseDiagnostic = line => JSON.parse(line.slice(DIAGNOSTIC_PREFIX.length));
 
 test('normalizza DP5 attivo, inattivo e assente senza inferenze', () => {
   assert.equal(normalizeWt200HeatingActive('1'), true);
@@ -79,6 +82,111 @@ test('interpreta gli stessi otto record DP105 secondo 5+2, 6+1 e 7', () => {
 test('gestisce in sicurezza un payload DP105 non valido', () => {
   assert.equal(parseWt200Schedule('not-base64'), null);
   assert.equal(buildWt200LanSnapshot({ rawDps: {}, scheduleRaw: 'not-base64' }).schedule, null);
+});
+
+test('diagnostica schedule resta disattivata e non aggiunge letture o scritture LAN', async () => {
+  const logs = [];
+  let reads = 0;
+  let writes = 0;
+  const fake = {
+    on() {}, async connect() {}, async disconnect() {},
+    async get() { reads += 1; return { dps: { 105: SCHEDULE_RAW, 107: '1' } }; },
+    async set() { writes += 1; },
+  };
+  const adapter = new Wt200TuyaLanAdapter({
+    deviceId: 'wt200-secret-id', ip: '127.0.0.1', localKey: 'secret-local-key',
+    createDevice: () => fake, diagnosticLogger: line => logs.push(line),
+  });
+
+  const snapshot = await adapter.read();
+
+  assert.equal(snapshot.schedule.weekPattern, '5+2');
+  assert.equal(reads, 1);
+  assert.equal(writes, 0);
+  assert.deepEqual(logs, []);
+});
+
+test('diagnostica schedule descrive formati e cache senza esporre payload o credenziali', async () => {
+  const logs = [];
+  const listeners = new Map();
+  let reads = 0;
+  let writes = 0;
+  const fake = {
+    on(event, listener) { listeners.set(event, listener); },
+    async connect() {}, async disconnect() {},
+    async get() { reads += 1; return { dps: { 105: SCHEDULE_RAW, 107: 3, 5: '0' } }; },
+    async set() { writes += 1; },
+  };
+  const adapter = new Wt200TuyaLanAdapter({
+    deviceId: 'wt200-secret-id', ip: '192.0.2.10', localKey: 'secret-local-key',
+    createDevice: () => fake, scheduleDiagnostics: true,
+    diagnosticLogger: line => logs.push(line),
+    now: () => '2026-10-23T12:00:00.000Z',
+  });
+
+  await adapter.read();
+  listeners.get('data')({ dps: { 105: [...Buffer.from(SCHEDULE_RAW, 'base64')] } });
+  listeners.get('dp-refresh')({ dps: { 107: '2' } });
+  adapter.capturePayload({ dps: { 105: Buffer.from(SCHEDULE_RAW, 'base64') } }, { eventType: 'data' });
+  adapter.capturePayload({ dps: {} }, { eventType: 'data' });
+
+  const [both, arrayValue, onlyPattern, bufferValue, cachedOnly] = logs.map(parseDiagnostic);
+  assert.deepEqual(both.datapointKeys, ['5', '105', '107']);
+  assert.deepEqual(both.dp105, { source: 'current', type: 'string', length: SCHEDULE_RAW.length, valid: true });
+  assert.deepEqual(both.dp107, { source: 'current', type: 'number', normalized: '7', valid: true });
+  assert.equal(both.eventType, 'get');
+  assert.equal(both.connected, true);
+  assert.equal(both.connectionSequence, 1);
+  assert.deepEqual(arrayValue.dp105, { source: 'current', type: 'array', length: 32, valid: false });
+  assert.equal(arrayValue.dp107.source, 'cache');
+  assert.equal(onlyPattern.dp105.source, 'cache');
+  assert.deepEqual(onlyPattern.dp107, { source: 'current', type: 'string', normalized: '6+1', valid: true });
+  assert.deepEqual(bufferValue.dp105, { source: 'current', type: 'buffer', length: 32, valid: false });
+  assert.equal(cachedOnly.dp105.source, 'cache');
+  assert.equal(cachedOnly.dp107.source, 'cache');
+  assert.equal(reads, 1);
+  assert.equal(writes, 0);
+  const output = logs.join('\n');
+  assert.doesNotMatch(output, new RegExp(SCHEDULE_RAW.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(output, /secret-local-key|wt200-secret-id|192\.0\.2\.10/);
+});
+
+test('diagnostica distingue datapoint mai osservati e cache conservata dopo reconnect', async () => {
+  const logs = [];
+  const listeners = [];
+  let creations = 0;
+  let reads = 0;
+  const createDevice = () => {
+    const ownListeners = new Map();
+    listeners.push(ownListeners);
+    const first = creations++ === 0;
+    return {
+      on(event, listener) { ownListeners.set(event, listener); },
+      async connect() {}, async disconnect() {},
+      async get() {
+        reads += 1;
+        return first ? { dps: { 105: SCHEDULE_RAW, 107: '1' } } : { dps: { 3: 205 } };
+      },
+    };
+  };
+  const adapter = new Wt200TuyaLanAdapter({
+    deviceId: 'wt200-1', ip: '127.0.0.1', localKey: 'test', createDevice,
+    scheduleDiagnostics: true, diagnosticLogger: line => logs.push(line),
+  });
+
+  adapter.capturePayload({ dps: {} }, { eventType: 'data' });
+  await adapter.read();
+  listeners[0].get('disconnected')();
+  await adapter.read();
+
+  const neverObserved = parseDiagnostic(logs[0]);
+  const afterReconnect = parseDiagnostic(logs.at(-1));
+  assert.equal(neverObserved.dp105.source, 'never');
+  assert.equal(neverObserved.dp107.source, 'never');
+  assert.equal(afterReconnect.connectionSequence, 2);
+  assert.equal(afterReconnect.dp105.source, 'cache');
+  assert.equal(afterReconnect.dp107.source, 'cache');
+  assert.equal(reads, 2);
 });
 
 test('encoda DP105 preservando byte3 e record invariati', () => {
