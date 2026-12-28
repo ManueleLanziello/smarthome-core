@@ -46,13 +46,43 @@ export class CiarraTuyaLanAdapter {
     this.wait = wait;
     this.operationTimeoutMs = operationTimeoutMs;
     this.verifyDelayMs = verifyDelayMs;
-    this.operationQueue = Promise.resolve();
+    this.queue = [];
+    this.running = false;
+    this.pendingRead = null;
   }
 
-  #serialize(operation) {
-    const next = this.operationQueue.then(operation, operation);
-    this.operationQueue = next.catch(() => undefined);
-    return next;
+  #enqueue(operation, field) {
+    const tail = this.queue.at(-1);
+    if (field && tail?.field === field) {
+      this.queue.pop();
+      clearTimeout(tail.timer);
+      tail.reject(new Error('Comando CIARRA sostituito.'));
+    }
+    const result = new Promise((resolve, reject) => {
+      const job = { operation, field, resolve, reject };
+      job.timer = setTimeout(() => {
+        const index = this.queue.indexOf(job);
+        if (index >= 0) this.queue.splice(index, 1);
+        reject(timeoutError());
+      }, 12000);
+      this.queue.push(job);
+    });
+    void this.#drain();
+    return result;
+  }
+
+  async #drain() {
+    if (this.running) return;
+    this.running = true;
+    try {
+      while (this.queue.length) {
+        const job = this.queue.shift();
+        try {
+          clearTimeout(job.timer);
+          job.resolve(await job.operation());
+        } catch (error) { job.reject(error); }
+      }
+    } finally { this.running = false; }
   }
 
   async #withTimeout(operation) {
@@ -84,7 +114,7 @@ export class CiarraTuyaLanAdapter {
       await this.#withTimeout(device.connect());
       return await this.#withTimeout(operation(device));
     } finally {
-      try { await device.disconnect(); } catch { /* La sessione è comunque terminata o non raggiungibile. */ }
+      try { await this.#withTimeout(device.disconnect()); } catch { /* La sessione è comunque terminata o non raggiungibile. */ }
     }
   }
 
@@ -101,21 +131,34 @@ export class CiarraTuyaLanAdapter {
   }
 
   async getState() {
-    return this.#serialize(() => this.#readState());
+    if (!this.pendingRead) {
+      const read = this.#enqueue(() => this.#readState());
+      this.pendingRead = read;
+      const clear = () => { if (this.pendingRead === read) this.pendingRead = null; };
+      read.then(clear, clear);
+    }
+    return this.pendingRead;
   }
 
   async #writeAndVerify({ dp, rawValue, field, expected }) {
-    return this.#serialize(async () => {
+    this.pendingRead = null;
+    return this.#enqueue(async () => {
       await this.#withDevice(device => device.set({ dps: dp, set: rawValue }));
-      await this.wait(this.verifyDelayMs);
-      const state = await this.#readState();
+      // Retry only the read if the first session failed or the DP is still settling.
+      let state;
+      try { state = await this.#readState(); } catch { /* Reconnect for the final read. */ }
+      if (state?.[field] !== expected) {
+        await this.wait(this.verifyDelayMs);
+        state = await this.#readState();
+      }
       if (state[field] !== expected) {
         const error = new Error('La CIARRA non ha confermato il comando LAN.');
         error.code = 'CIARRA_WRITE_NOT_CONFIRMED';
+        error.state = state;
         throw error;
       }
       return state;
-    });
+    }, field);
   }
 
   async setPower(power) {

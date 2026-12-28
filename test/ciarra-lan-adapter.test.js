@@ -86,7 +86,7 @@ test('ECONNRESET asincrono viene intercettato e una lettura successiva puo ripro
   assert.equal(devices.length, 2);
 });
 
-test('power, velocita e luce scrivono solo DP1/DP2/DP104 e verificano con una nuova sessione dopo 5 secondi', async () => {
+test('power, velocita e luce scrivono solo DP1/DP2/DP104 e verificano con una nuova sessione senza attesa fissa', async () => {
   const fixture = adapterFixture();
   assert.equal((await fixture.adapter.setPower(true)).power, true);
   assert.equal((await fixture.adapter.setFanSpeed(2)).fanSpeed, 2);
@@ -96,7 +96,7 @@ test('power, velocita e luce scrivono solo DP1/DP2/DP104 e verificano con una nu
     { dps: 2, set: '2' },
     { dps: 104, set: 'Level_2' },
   ]);
-  assert.deepEqual(fixture.waits, [5000, 5000, 5000]);
+  assert.deepEqual(fixture.waits, []);
   assert.equal(fixture.devices.length, 6);
   assert.equal(fixture.devices.every(device => device.disconnected), true);
   assert.equal(fixture.state['12'], '0');
@@ -127,5 +127,34 @@ test('mancata conferma del GET post-write produce errore senza retry aggressivi'
   const originalFactory = adapter.createDevice;
   adapter.createDevice = options => { creations += 1; return originalFactory(options); };
   await assert.rejects(adapter.setPower(true), error => error.code === 'CIARRA_WRITE_NOT_CONFIRMED');
-  assert.equal(creations, 2);
+  assert.equal(creations, 3);
+});
+
+test('letture concorrenti condivise e accensione confermata dopo assestamento senza una seconda scrittura', async () => {
+  const fixture = adapterFixture();
+  let reads = 0;
+  const factory = fixture.adapter.createDevice;
+  fixture.adapter.createDevice = options => {
+    const device = factory(options);
+    const get = device.get;
+    device.get = async () => ++reads === 2 ? { dps: { 1: false } } : get();
+    return device;
+  };
+  await Promise.all([fixture.adapter.getState(), fixture.adapter.getState()]);
+  assert.equal(reads, 1);
+  assert.equal((await fixture.adapter.setPower(true)).power, true);
+  assert.equal(reads, 3);
+  assert.equal(fixture.writes.length, 1);
+  assert.deepEqual(fixture.waits, [5000]);
+});
+
+test('richieste API concorrenti sostituiscono le scritture ancora in coda, rispettando POWER', async () => {
+  const fixture = adapterFixture();
+  const firstRead = fixture.adapter.getState();
+  const obsolete = assert.rejects(fixture.adapter.setFanSpeed(1), /sostituito/);
+  const latest = fixture.adapter.setFanSpeed(4);
+  const off = fixture.adapter.setPower(false);
+  const afterOff = fixture.adapter.setFanSpeed(0);
+  await Promise.all([firstRead, obsolete, latest, off, afterOff]);
+  assert.deepEqual(fixture.writes.map(command => [command.dps, command.set]), [[2, '4'], [1, false], [2, '0']]);
 });
